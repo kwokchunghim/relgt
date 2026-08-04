@@ -1,9 +1,11 @@
 import random
 import os
 import time
+import hashlib
+import json
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
-from typing import List, Optional, Tuple, Dict
+from typing import List, Optional, Tuple, Dict, Sequence
 
 import numpy as np
 import h5py
@@ -15,8 +17,6 @@ from torch import Tensor
 from torch.utils.data import Dataset
 
 from torch_geometric.data import HeteroData
-from sentence_transformers import SentenceTransformer
-
 from relbench.base import Dataset, EntityTask
 from relbench.modeling.graph import get_node_train_table_input
 
@@ -24,9 +24,14 @@ from collections import defaultdict
 
 GLOBAL_ADJ = None
 GLOBAL_ALL_NODES = None
+GLOBAL_GRAPH_SIGNATURE = None
+
+PRECOMPUTE_FORMAT_VERSION = 2
 
 class GloveTextEmbedding:
         def __init__(self, device: torch.device):
+            from sentence_transformers import SentenceTransformer
+
             self.model = SentenceTransformer("sentence-transformers/average_word_embeddings_glove.6B.300d", device=device)
         
         def __call__(self, sentences: List[str]) -> Tensor:
@@ -54,6 +59,51 @@ def init_worker_globals(adj, all_nodes):
     global GLOBAL_ADJ, GLOBAL_ALL_NODES
     GLOBAL_ADJ = adj
     GLOBAL_ALL_NODES = all_nodes
+
+
+def _reset_sampling_globals():
+    """Reset process-local sampling state, primarily for graph changes and tests."""
+    global GLOBAL_ADJ, GLOBAL_ALL_NODES, GLOBAL_GRAPH_SIGNATURE
+    GLOBAL_ADJ = None
+    GLOBAL_ALL_NODES = None
+    GLOBAL_GRAPH_SIGNATURE = None
+
+
+def _update_digest_with_tensor(digest, tensor: torch.Tensor) -> None:
+    tensor = tensor.detach().cpu().contiguous()
+    digest.update(str(tensor.dtype).encode())
+    digest.update(str(tuple(tensor.shape)).encode())
+    digest.update(tensor.numpy().tobytes())
+
+
+def graph_sampling_signature(data: HeteroData) -> str:
+    """Hash graph inputs that affect temporal neighborhood sampling and features."""
+    digest = hashlib.sha256()
+    for node_type in data.node_types:
+        store = data[node_type]
+        digest.update(node_type.encode())
+        digest.update(str(store.num_nodes).encode())
+        if hasattr(store, "time"):
+            _update_digest_with_tensor(digest, store.time)
+        if hasattr(store, "tf"):
+            digest.update(repr(store.tf.col_names_dict).encode())
+    for edge_type in data.edge_types:
+        digest.update(repr(edge_type).encode())
+        _update_digest_with_tensor(digest, data[edge_type].edge_index)
+    return digest.hexdigest()
+
+
+def _stable_sample_seed(
+    base_seed: int,
+    node_type: str,
+    node_idx: int,
+    seed_time: float,
+    sample_size: int,
+) -> int:
+    payload = f"{base_seed}|{node_type}|{node_idx}|{seed_time}|{sample_size}"
+    return int.from_bytes(
+        hashlib.blake2b(payload.encode(), digest_size=4).digest(), "little"
+    )
 
 
 def gather_1_and_2_hop_with_seed_time(
@@ -156,7 +206,10 @@ def _process_one_seed(args):
     # separate 1-hop, 2-hop
     one_hop_neighbors = [n for n in T_hat_list if n[2] == 1]
     two_hop_neighbors = [n for n in T_hat_list if n[2] == 2]
-    combined_neighbors = one_hop_neighbors + two_hop_neighbors
+    combined_neighbors = sorted(
+        one_hop_neighbors + two_hop_neighbors,
+        key=lambda value: (value[2], value[0], value[1]),
+    )
 
     # 2. If we have enough neighbors => random.sample
     #    If not => random.choices
@@ -165,11 +218,20 @@ def _process_one_seed(args):
     elif 0 < size_th < K_minus_1:
         chosen_neighbors = random.choices(combined_neighbors, k=K_minus_1)
     else:
-        # fallback from GLOBAL_ALL_NODES
-        if K_minus_1 <= len(GLOBAL_ALL_NODES):
-            fallback = random.sample(GLOBAL_ALL_NODES, K_minus_1)
+        # Fallback nodes must obey the same temporal cutoff as graph neighbors.
+        eligible_fallback = []
+        for fallback_type, fallback_idx in GLOBAL_ALL_NODES:
+            if hasattr(data[fallback_type], "time"):
+                if data[fallback_type].time[fallback_idx].item() > seed_time:
+                    continue
+            eligible_fallback.append((fallback_type, fallback_idx))
+        if not eligible_fallback:
+            eligible_fallback = [(seed_node_type, seed_node_idx)]
+
+        if K_minus_1 <= len(eligible_fallback):
+            fallback = random.sample(eligible_fallback, K_minus_1)
         else:
-            fallback = random.choices(GLOBAL_ALL_NODES, k=K_minus_1)
+            fallback = random.choices(eligible_fallback, k=K_minus_1)
         chosen_neighbors = []
         for (ft, fi) in fallback:
             if hasattr(data[ft], "time"):
@@ -207,7 +269,7 @@ def _process_one_seed(args):
     if len(edges) == 0:
         edge_index = np.zeros((2, 0), dtype=np.int32)
     else:
-        arr = np.array(edges, dtype=np.int32)
+        arr = np.array(sorted(edges), dtype=np.int32)
         edge_index = arr.T  # shape [2, E]
 
     return (seed_node_type, seed_node_idx, final_tokens, edge_index)
@@ -218,18 +280,24 @@ def local_nodes_hetero(
     table_input_nodes: tuple,
     table_input_time: torch.Tensor,
     undirected: bool = True,
-    num_workers: int = None
+    num_workers: int = None,
+    seed: int = 42,
 ):
     """
-    Produces a dictionary S[seed_node_type][idx] for each node in `table_input_nodes[1]`.
-    local neighbor sampling up to 2-hop, with fallback if needed, in parallel.
+    Produce one sampled neighborhood per task row, preserving row order.
+
+    The same entity can occur at multiple timestamps, so samples must not be keyed only
+    by entity ID.
     """
-    global GLOBAL_ADJ, GLOBAL_ALL_NODES
+    global GLOBAL_ADJ, GLOBAL_ALL_NODES, GLOBAL_GRAPH_SIGNATURE
 
     # 1) Build adjacency once
-    if GLOBAL_ADJ is None:
+    signature = graph_sampling_signature(data)
+    if GLOBAL_ADJ is None or GLOBAL_GRAPH_SIGNATURE != signature:
         adjacency = build_adjacency_hetero(data, undirected=undirected)
         GLOBAL_ADJ = adjacency
+        GLOBAL_GRAPH_SIGNATURE = signature
+        GLOBAL_ALL_NODES = None
     else:
         adjacency = GLOBAL_ADJ
 
@@ -251,27 +319,25 @@ def local_nodes_hetero(
     for i, node_idx_t in enumerate(seed_node_idxs):
         node_idx = node_idx_t.item()
         seed_t = table_input_time[i].item()
-        seed_val = hash((seed_node_type, node_idx, seed_t, K)) & 0xffffffff
+        seed_val = _stable_sample_seed(seed, seed_node_type, node_idx, seed_t, K)
         tasks.append((data, K, seed_node_type, node_idx, seed_t, seed_val))
 
     if num_workers is None:
-        from multiprocessing import cpu_count
-        num_workers = min(cpu_count()-20, len(tasks))
+        num_workers = max(1, min(max(cpu_count() - 20, 1), len(tasks)))
 
     # 4) Run neighbor sampling for each node in parallel
-    with Pool(
-        processes=num_workers,
-        initializer=init_worker_globals,
-        initargs=(adjacency, all_nodes_all_types)  # pass both adjacency and fallback
-    ) as pool:
-        results = pool.map(_process_one_seed, tasks)
+    if num_workers == 0:
+        init_worker_globals(adjacency, all_nodes_all_types)
+        results = [_process_one_seed(task_args) for task_args in tasks]
+    else:
+        with Pool(
+            processes=num_workers,
+            initializer=init_worker_globals,
+            initargs=(adjacency, all_nodes_all_types),
+        ) as pool:
+            results = pool.map(_process_one_seed, tasks)
 
-    # 5) Build the final dictionary S
-    S = {seed_node_type: {}}
-    for (nt, idx, final_list, edge_index) in results:
-        S[nt][idx] = (final_list, edge_index)
-
-    return S
+    return [(final_list, edge_index) for _, _, final_list, edge_index in results]
 
 
 ########################################
@@ -288,7 +354,9 @@ class RelGTTokens(Dataset):
         num_workers: int = None,
         precompute: bool = True,
         precomputed_dir: str = None,
-        train_stage: str = "finetune"
+        train_stage: str = "finetune",
+        seed: int = 42,
+        row_indices: Optional[Sequence[int]] = None,
     ):
         super().__init__()
         self.data = data
@@ -299,14 +367,27 @@ class RelGTTokens(Dataset):
         self.num_workers = num_workers
         self.precompute = precompute
         self.precomputed_dir = precomputed_dir
+        self.seed = seed
 
         # Retrieve the table and the seeds/targets
         self.table = self.task.get_table(split=self.split)
         self.table_input = get_node_train_table_input(self.table, self.task)
-        self.node_type, self.node_idxs = self.table_input.nodes
-        self.target = self.table_input.target if self.table_input.target is not None else None
-
-        self.time = getattr(self.table_input, "time", None)
+        self.node_type, all_node_idxs = self.table_input.nodes
+        all_target = self.table_input.target
+        all_time = getattr(self.table_input, "time", None)
+        if row_indices is None:
+            self.task_row_indices = torch.arange(len(all_node_idxs), dtype=torch.long)
+        else:
+            self.task_row_indices = torch.as_tensor(row_indices, dtype=torch.long)
+            if self.task_row_indices.ndim != 1 or len(self.task_row_indices) == 0:
+                raise ValueError("row_indices must be a non-empty one-dimensional sequence")
+            if self.task_row_indices.min() < 0 or self.task_row_indices.max() >= len(all_node_idxs):
+                raise IndexError("row_indices contains an out-of-range task row")
+        self.node_idxs = all_node_idxs[self.task_row_indices]
+        self.target = (
+            all_target[self.task_row_indices] if all_target is not None else None
+        )
+        self.time = all_time[self.task_row_indices] if all_time is not None else None
         self.transform = getattr(self.table_input, "transform", None)
 
         # type <-> index mappings
@@ -319,13 +400,17 @@ class RelGTTokens(Dataset):
         # Create global index mappings for (type_id, local_id)
         self._create_global_mappings()
 
+        self.graph_signature = graph_sampling_signature(self.data)
+        self.row_signature = self._row_signature()
+        self.cache_metadata = self._cache_metadata()
+
         # HDF5 path
         self.precomputed_path = self._construct_precomputed_path()
         
         self.train_stage = train_stage
 
         if self.precompute:
-            if os.path.exists(self.precomputed_path):
+            if self._cache_is_valid():
                 print(f"[{self.split}] Found existing HDF5 at {self.precomputed_path}")
             else:
                 print(f"[{self.split}] Precomputing neighbor sampling (K={self.K})...")
@@ -364,13 +449,49 @@ class RelGTTokens(Dataset):
     def _construct_precomputed_path(self) -> str:
         if not self.precomputed_dir:
             raise ValueError("must provide a 'precomputed_dir' to store expansions.")
+        cache_name = (
+            f"k{self.K}-s{self.seed}-u{int(self.undirected)}-"
+            f"g{self.graph_signature[:12]}-r{self.row_signature[:12]}"
+        )
         path = os.path.join(
             self.precomputed_dir,
-            str(self.K),
-            f"{self.split}.h5"
+            f"v{PRECOMPUTE_FORMAT_VERSION}",
+            cache_name,
+            f"{self.split}.h5",
         )
         os.makedirs(os.path.dirname(path), exist_ok=True)
         return path
+
+    def _row_signature(self) -> str:
+        digest = hashlib.sha256()
+        _update_digest_with_tensor(digest, self.node_idxs)
+        if self.time is not None:
+            _update_digest_with_tensor(digest, self.time)
+        _update_digest_with_tensor(digest, self.task_row_indices)
+        return digest.hexdigest()
+
+    def _cache_metadata(self) -> dict:
+        return {
+            "format_version": PRECOMPUTE_FORMAT_VERSION,
+            "split": self.split,
+            "K": self.K,
+            "seed": self.seed,
+            "undirected": self.undirected,
+            "graph_signature": self.graph_signature,
+            "row_signature": self.row_signature,
+            "num_rows": len(self.node_idxs),
+        }
+
+    def _cache_is_valid(self) -> bool:
+        if not os.path.exists(self.precomputed_path):
+            return False
+        try:
+            with h5py.File(self.precomputed_path, "r") as hf:
+                metadata = json.loads(hf.attrs["metadata"])
+                required = {"types", "indices", "hops", "times", "edges", "edges_offsets"}
+                return metadata == self.cache_metadata and required.issubset(hf.keys())
+        except (OSError, KeyError, TypeError, json.JSONDecodeError):
+            return False
 
     def __len__(self):
         return len(self.node_idxs)
@@ -404,79 +525,86 @@ class RelGTTokens(Dataset):
         total = len(self.node_idxs)
         chunk_size = 10000
 
-        with h5py.File(self.precomputed_path, 'w') as hf:
-            datasets = self._create_datasets(hf, total)
+        temporary_path = f"{self.precomputed_path}.tmp-{os.getpid()}"
+        try:
+            with h5py.File(temporary_path, 'w') as hf:
+                hf.attrs["metadata"] = json.dumps(self.cache_metadata, sort_keys=True)
+                datasets = self._create_datasets(hf, total)
             
-            adjacency_all = [None] * total
+                adjacency_all = [None] * total
 
-            with tqdm(total=total, desc=f"Precomputing '{self.split}'") as pbar:
-                for start_idx in range(0, total, chunk_size):
-                    end_idx = min(start_idx + chunk_size, total)
-                    size_chunk = end_idx - start_idx
+                with tqdm(total=total, desc=f"Precomputing '{self.split}'") as pbar:
+                    for start_idx in range(0, total, chunk_size):
+                        end_idx = min(start_idx + chunk_size, total)
+                        size_chunk = end_idx - start_idx
 
-                    # Slice node indices for this chunk
-                    chunk_node_idxs = self.node_idxs[start_idx:end_idx]
-                    chunk_times = None
-                    if self.time is not None:
-                        chunk_times = self.time[start_idx:end_idx]
+                        # Slice node indices for this chunk
+                        chunk_node_idxs = self.node_idxs[start_idx:end_idx]
+                        chunk_times = None
+                        if self.time is not None:
+                            chunk_times = self.time[start_idx:end_idx]
 
-                    # neighbors sampling
-                    S_chunk = local_nodes_hetero(
-                        data=self.data.to("cpu"),  # or keep on CPU
-                        K=self.K,
-                        table_input_nodes=(self.node_type, chunk_node_idxs),
-                        table_input_time=chunk_times,
-                        undirected=self.undirected,
-                        num_workers=self.num_workers
-                    )
+                        # neighbors sampling
+                        samples_chunk = local_nodes_hetero(
+                            data=self.data.to("cpu"),
+                            K=self.K,
+                            table_input_nodes=(self.node_type, chunk_node_idxs),
+                            table_input_time=chunk_times,
+                            undirected=self.undirected,
+                            num_workers=self.num_workers,
+                            seed=self.seed,
+                        )
 
-                    # arrays to fill
-                    c_types = np.zeros((size_chunk, self.K), dtype=np.int16)
-                    c_indices = np.zeros((size_chunk, self.K), dtype=np.int32)
-                    c_hops = np.zeros((size_chunk, self.K), dtype=np.int8)
-                    c_times = np.zeros((size_chunk, self.K), dtype=np.float32)
+                        # arrays to fill
+                        c_types = np.zeros((size_chunk, self.K), dtype=np.int16)
+                        c_indices = np.zeros((size_chunk, self.K), dtype=np.int32)
+                        c_hops = np.zeros((size_chunk, self.K), dtype=np.int8)
+                        c_times = np.zeros((size_chunk, self.K), dtype=np.float32)
 
-                    # fill arrays row-by-row
-                    for i, node_id in enumerate(chunk_node_idxs):
-                        final_nodes, edge_index = S_chunk[self.node_type][int(node_id)]
-                        for j, (t_str, nbr_loc_idx, hop, t_val, c1hops) in enumerate(final_nodes):
-                            c_types[i, j] = self.node_type_to_index[t_str]
-                            c_indices[i, j] = nbr_loc_idx
-                            c_hops[i, j] = hop
-                            c_times[i, j] = t_val
-                        adjacency_all[start_idx + i] = edge_index
+                        # fill arrays row-by-row
+                        for i, (final_nodes, edge_index) in enumerate(samples_chunk):
+                            for j, (t_str, nbr_loc_idx, hop, t_val, c1hops) in enumerate(final_nodes):
+                                c_types[i, j] = self.node_type_to_index[t_str]
+                                c_indices[i, j] = nbr_loc_idx
+                                c_hops[i, j] = hop
+                                c_times[i, j] = t_val
+                            adjacency_all[start_idx + i] = edge_index
 
-                    # write chunk to HDF5
-                    datasets["types"][start_idx:end_idx] = c_types
-                    datasets["indices"][start_idx:end_idx] = c_indices
-                    datasets["hops"][start_idx:end_idx] = c_hops
-                    datasets["times"][start_idx:end_idx] = c_times
+                        # write chunk to HDF5
+                        datasets["types"][start_idx:end_idx] = c_types
+                        datasets["indices"][start_idx:end_idx] = c_indices
+                        datasets["hops"][start_idx:end_idx] = c_hops
+                        datasets["times"][start_idx:end_idx] = c_times
 
-                    pbar.update(size_chunk)
+                        pbar.update(size_chunk)
 
-                    # cleanup
-                    del S_chunk
-                    gc.collect()
+                        del samples_chunk
+                        gc.collect()
             
-            # store adjacency in "edges" + "edges_offsets"
-            offsets = np.zeros(total+1, dtype=np.uint64)
-            for i in range(total):
-                if adjacency_all[i] is not None:
-                    E_i = adjacency_all[i].shape[1]  # [2, E]
-                else:
-                    E_i = 0
-                offsets[i+1] = offsets[i] + E_i
+                # store adjacency in "edges" + "edges_offsets"
+                offsets = np.zeros(total+1, dtype=np.uint64)
+                for i in range(total):
+                    if adjacency_all[i] is not None:
+                        E_i = adjacency_all[i].shape[1]  # [2, E]
+                    else:
+                        E_i = 0
+                    offsets[i+1] = offsets[i] + E_i
 
-            total_edges = offsets[-1]
-            edges_dset = hf.create_dataset("edges", shape=(2, total_edges), dtype='int16')
-            for i in range(total):
-                e_arr = adjacency_all[i]
-                start = offsets[i]
-                end_ = offsets[i+1]
-                if e_arr is not None and e_arr.size > 0:
-                    edges_dset[:, start:end_] = e_arr
+                total_edges = offsets[-1]
+                edges_dset = hf.create_dataset("edges", shape=(2, total_edges), dtype='int16')
+                for i in range(total):
+                    e_arr = adjacency_all[i]
+                    start = offsets[i]
+                    end_ = offsets[i+1]
+                    if e_arr is not None and e_arr.size > 0:
+                        edges_dset[:, start:end_] = e_arr
                     
-            hf.create_dataset("edges_offsets", data=offsets)
+                hf.create_dataset("edges_offsets", data=offsets)
+                hf.flush()
+            os.replace(temporary_path, self.precomputed_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
 
     def __getitem__(self, idx: int):
         """
@@ -517,6 +645,7 @@ class RelGTTokens(Dataset):
         # it's a stable ID for the sample's row 
         # used during evaluation/test to match predictions to the original table
         sample["global_idx"] = idx
+        sample["task_row_idx"] = int(self.task_row_indices[idx])
         return sample, label
 
     def collate(self, batch: List[Tuple[dict, Optional[torch.Tensor]]]):
@@ -577,6 +706,9 @@ class RelGTTokens(Dataset):
         
         global_idxs = [s["global_idx"] for s in samples]
         global_idxs = torch.tensor(global_idxs, dtype=torch.long)
+        task_row_idxs = torch.tensor(
+            [s["task_row_idx"] for s in samples], dtype=torch.long
+        )
 
         out.update({
             "grouped_tfs": grouped_tfs,
@@ -584,6 +716,7 @@ class RelGTTokens(Dataset):
             "flat_batch_idx": flat_batch_idx,
             "flat_nbr_idx": flat_nbr_idx,
             "global_idx": global_idxs,
+            "task_row_idx": task_row_idxs,
         })
         
         # handling for subgraph adjs for each sample in a batch
