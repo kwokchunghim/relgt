@@ -100,6 +100,7 @@ def _stable_sample_seed(
     seed_time: float,
     sample_size: int,
 ) -> int:
+    """Derive a process-stable seed; timestamp changes intentionally change it."""
     payload = f"{base_seed}|{node_type}|{node_idx}|{seed_time}|{sample_size}"
     return int.from_bytes(
         hashlib.blake2b(payload.encode(), digest_size=4).digest(), "little"
@@ -206,6 +207,7 @@ def _process_one_seed(args):
     # separate 1-hop, 2-hop
     one_hop_neighbors = [n for n in T_hat_list if n[2] == 1]
     two_hop_neighbors = [n for n in T_hat_list if n[2] == 2]
+    # Set-derived neighbors need a stable order before seeded random sampling.
     combined_neighbors = sorted(
         one_hop_neighbors + two_hop_neighbors,
         key=lambda value: (value[2], value[0], value[1]),
@@ -375,6 +377,7 @@ class RelGTTokens(Dataset):
         self.node_type, all_node_idxs = self.table_input.nodes
         all_target = self.table_input.target
         all_time = getattr(self.table_input, "time", None)
+        # Select in task-row coordinates so IDs, times, targets, and caches stay aligned.
         if row_indices is None:
             self.task_row_indices = torch.arange(len(all_node_idxs), dtype=torch.long)
         else:
