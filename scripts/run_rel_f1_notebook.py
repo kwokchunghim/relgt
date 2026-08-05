@@ -18,7 +18,12 @@ from typing import Any
 
 POLL_SECONDS = 30
 TERMINATION_GRACE_SECONDS = 60
-REQUIRED_MODELS = {"RelGT", "XGBoost"}
+REQUIRED_MODELS = {
+    "RelGT baseline",
+    "RelGT larger + weighted",
+    "XGBoost baseline",
+    "XGBoost balanced",
+}
 REQUIRED_SPLITS = {"train", "val", "test"}
 REQUIRED_METRICS = {"average_precision", "accuracy", "f1", "roc_auc"}
 
@@ -35,7 +40,21 @@ def sha256_files(paths: list[Path]) -> str:
     digest = hashlib.sha256()
     for path in paths:
         digest.update(str(path).encode())
-        digest.update(path.read_bytes())
+        if path.suffix == ".ipynb":
+            notebook = json.loads(path.read_text())
+            code_cells = [
+                {
+                    "source": cell.get("source", ""),
+                    "tags": cell.get("metadata", {}).get("tags", []),
+                }
+                for cell in notebook.get("cells", [])
+                if cell.get("cell_type") == "code"
+            ]
+            digest.update(
+                json.dumps(code_cells, sort_keys=True, separators=(",", ":")).encode()
+            )
+        else:
+            digest.update(path.read_bytes())
     return digest.hexdigest()
 
 
@@ -162,33 +181,45 @@ def attempt_parameters(mode: str) -> dict[str, Any]:
         return {
             "RUN_MODE": "full",
             "TRAIN_CAP": None,
-            "RELGT_K": 32,
-            "RELGT_CHANNELS": 128,
+            "RELGT_K": 64,
+            "RELGT_CHANNELS": 192,
+            "RELGT_LOCAL_LAYERS": 2,
+            "RELGT_HEADS": 6,
             "RELGT_BATCH_SIZE": 8,
-            "RELGT_EPOCHS": 10,
-            "RELGT_PATIENCE": 3,
-            "XGB_ESTIMATORS": 500,
+            "RELGT_EPOCHS": 25,
+            "RELGT_PATIENCE": 5,
+            "RELGT_DROPOUT": 0.15,
+            "RELGT_LR": 1e-4,
+            "XGB_ESTIMATORS": 1000,
         }
     if mode == "medium":
         return {
             "RUN_MODE": "medium",
             "TRAIN_CAP": 1000,
-            "RELGT_K": 16,
-            "RELGT_CHANNELS": 64,
+            "RELGT_K": 32,
+            "RELGT_CHANNELS": 128,
+            "RELGT_LOCAL_LAYERS": 1,
+            "RELGT_HEADS": 4,
             "RELGT_BATCH_SIZE": 16,
-            "RELGT_EPOCHS": 5,
-            "RELGT_PATIENCE": 2,
-            "XGB_ESTIMATORS": 300,
+            "RELGT_EPOCHS": 8,
+            "RELGT_PATIENCE": 3,
+            "RELGT_DROPOUT": 0.15,
+            "RELGT_LR": 1e-4,
+            "XGB_ESTIMATORS": 500,
         }
     return {
         "RUN_MODE": "quick",
         "TRAIN_CAP": 500,
         "RELGT_K": 16,
         "RELGT_CHANNELS": 64,
+        "RELGT_LOCAL_LAYERS": 1,
+        "RELGT_HEADS": 4,
         "RELGT_BATCH_SIZE": 16,
         "RELGT_EPOCHS": 3,
         "RELGT_PATIENCE": 2,
-        "XGB_ESTIMATORS": 150,
+        "RELGT_DROPOUT": 0.15,
+        "RELGT_LR": 1e-4,
+        "XGB_ESTIMATORS": 200,
     }
 
 
@@ -250,7 +281,8 @@ def run_attempt(
                         print(
                             f"[{parameters['RUN_MODE']}] {elapsed / 60:.1f}m "
                             f"stage={heartbeat.get('stage')} epoch={heartbeat.get('epoch')} "
-                            f"batch={heartbeat.get('batch')} val={heartbeat.get('val_roc_auc')}",
+                            f"batch={heartbeat.get('batch')} "
+                            f"val={heartbeat.get('validation_score')}",
                             flush=True,
                         )
                         last_heartbeat = heartbeat
@@ -285,6 +317,7 @@ def main() -> int:
     results_root = relgt_root / "results" / "notebooks"
     source_paths = [
         notebook,
+        Path(__file__).resolve(),
         relgt_root / "utils.py",
         relgt_root / "model.py",
         relgt_root / "encoders.py",
