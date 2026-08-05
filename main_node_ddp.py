@@ -149,7 +149,8 @@ data = {
         precompute=args.precompute,
         precomputed_dir=f"{args.cache_dir}/precomputed/{args.dataset}/{args.task}",
         num_workers=args.num_workers,
-        train_stage=args.train_stage)
+        train_stage=args.train_stage,
+        seed=args.seed)
         for split in ["train", "val", "test"]
     }
 
